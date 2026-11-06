@@ -1,0 +1,123 @@
+name: CI Evolution
+
+# Imagem da fork (patch de status ack e demais ajustes Taibra).
+# Não substitui os workflows oficiais, que publicam evoapicloud/evolution-api.
+on:
+  push:
+    branches: [main, develop, 2.3.7-status-ack]
+  pull_request:
+    branches: [main, develop, 2.3.7-status-ack]
+  workflow_dispatch:
+
+jobs:
+  quality-gate:
+    name: Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Check linting
+        run: npm run lint:check
+
+      - name: Generate Prisma Client
+        env:
+          DATABASE_PROVIDER: postgresql
+        run: npm run db:generate
+
+      - name: Build
+        run: npm run build
+
+  build-and-push:
+    name: Build & Push Evolution Image
+    needs: [quality-gate]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Docker Hub credentials
+        id: dockerhub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Sem DOCKERHUB_USERNAME/DOCKERHUB_TOKEN. O CI não publica no Docker Hub."
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get Date and Git Commit Short Hash
+        if: steps.dockerhub.outputs.available == 'true'
+        id: meta_vars
+        run: |
+          echo "date=$(date +'%Y.%m.%d')" >> $GITHUB_OUTPUT
+          echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        if: steps.dockerhub.outputs.available == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.dockerhub.outputs.available == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Docker Metadata
+        if: steps.dockerhub.outputs.available == 'true'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: admtaibra/evolution-api
+          tags: |
+            type=raw,value=${{ github.ref_name }}
+            type=raw,value=${{ github.ref_name }}-${{ steps.meta_vars.outputs.date }}-${{ steps.meta_vars.outputs.sha }}
+
+      - name: Build and Push Evolution Image
+        if: steps.dockerhub.outputs.available == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=evolution
+          cache-to: type=gha,mode=max,scope=evolution
+
+      - name: Image tags in job summary
+        if: steps.dockerhub.outputs.available == 'true'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "## Imagem no Docker Hub"
+            echo ""
+            echo "O GitHub Actions **não guarda** a imagem; só publica no Hub."
+            echo ""
+            echo '```'
+            printf '%s\n' "$IMAGE_TAGS"
+            echo '```'
+            echo ""
+            echo "- Pull: \`docker pull admtaibra/evolution-api:${{ github.ref_name }}\`"
+            echo "- [Tags no Docker Hub](https://hub.docker.com/r/admtaibra/evolution-api/tags)"
+          } >> "$GITHUB_STEP_SUMMARY"
