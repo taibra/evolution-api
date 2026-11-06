@@ -15,6 +15,11 @@ COPY ./tsup.config.ts ./
 
 RUN npm ci --silent
 
+# A Baileys 7.0.0-rc.9 não confirma o stanza <status> do WhatsApp.
+# Sem o ack, o servidor encerra a sessão cerca de 50 minutos depois.
+COPY ./Docker/patches/patch-baileys-status-ack.mjs /tmp/patch-baileys-status-ack.mjs
+RUN node /tmp/patch-baileys-status-ack.mjs
+
 COPY ./src ./src
 COPY ./public ./public
 COPY ./prisma ./prisma
