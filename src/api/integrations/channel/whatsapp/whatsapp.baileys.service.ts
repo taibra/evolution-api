@@ -249,6 +249,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private readonly msgRetryCounterCache: CacheStore = new NodeCache();
   private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
   private endSession = false;
+  private replacedRetry = 0;
+  private replacedTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly replacedRetryDelaysMs = [20000, 40000, 80000];
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
 
@@ -329,6 +332,37 @@ export class BaileysStartupService extends ChannelStartupService {
       base64: this.instance.qrcode?.base64,
       count: this.instance.qrcode?.count,
     };
+  }
+
+  private clearReplacedRetry() {
+    this.replacedRetry = 0;
+    if (this.replacedTimer) {
+      clearTimeout(this.replacedTimer);
+      this.replacedTimer = null;
+    }
+  }
+
+  /** Waits and tries again. Immediate reconnect on 440 fights the session that just replaced this one. */
+  private queueReplacedReconnect(statusCode: number): 'scheduled' | 'pending' | 'exhausted' {
+    if (this.replacedTimer) {
+      this.stateConnection = { state: 'connecting', statusReason: statusCode };
+      return 'pending';
+    }
+    const wait = this.replacedRetryDelaysMs[this.replacedRetry];
+    if (wait == null) return 'exhausted';
+    this.replacedRetry += 1;
+    const jitter = [...this.instance.name].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 8000;
+    const delayMs = wait + jitter;
+    this.stateConnection = { state: 'connecting', statusReason: statusCode };
+    this.logger.warn(
+      `Instance "${this.instance.name}" replaced (440). Retry ${this.replacedRetry} in ${Math.round(delayMs / 1000)}s.`,
+    );
+    this.replacedTimer = setTimeout(() => {
+      this.replacedTimer = null;
+      if (this.endSession) return;
+      this.connectToWhatsapp(this.phoneNumber).catch((error) => this.logger.error(error));
+    }, delayMs);
+    return 'scheduled';
   }
 
   private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
@@ -426,38 +460,31 @@ export class BaileysStartupService extends ChannelStartupService {
     if (connection === 'close') {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
-      // 440 means another session replaced this one. Reconnecting now fights that session and the close never gets saved.
       const replaced = statusCode === DisconnectReason.connectionReplaced;
       const shouldReconnect = !replaced && !codesToNotReconnect.includes(statusCode);
       if (replaced) {
-        this.endSession = true;
-        this.logger.warn(`Instance "${this.instance.name}" replaced (440). Closing without reconnect.`);
-        this.client?.ws?.close();
-        try {
-          this.client?.end(new Error('Connection replaced'));
-        } catch (error) {
-          this.logger.error(error);
+        const retry = this.queueReplacedReconnect(statusCode ?? DisconnectReason.connectionReplaced);
+        if (retry === 'scheduled') {
+          await this.prismaRepository.instance.update({
+            where: { id: this.instanceId },
+            data: { connectionStatus: 'connecting', disconnectionReasonCode: statusCode },
+          });
+          this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+        } else if (retry === 'exhausted') {
+          this.endSession = true;
+          this.stateConnection = { state: 'close', statusReason: statusCode ?? DisconnectReason.connectionReplaced };
+          this.logger.warn(`Instance "${this.instance.name}" replaced (440). Stopping after retries.`);
+          await this.prismaRepository.instance.update({
+            where: { id: this.instanceId },
+            data: {
+              connectionStatus: 'close',
+              disconnectionAt: new Date(),
+              disconnectionReasonCode: statusCode,
+              disconnectionObject: JSON.stringify(lastDisconnect),
+            },
+          });
+          this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
         }
-
-        this.sendDataWebhook(Events.STATUS_INSTANCE, {
-          instance: this.instance.name,
-          status: 'closed',
-          disconnectionAt: new Date(),
-          disconnectionReasonCode: statusCode,
-          disconnectionObject: JSON.stringify(lastDisconnect),
-        });
-
-        await this.prismaRepository.instance.update({
-          where: { id: this.instanceId },
-          data: {
-            connectionStatus: 'close',
-            disconnectionAt: new Date(),
-            disconnectionReasonCode: statusCode,
-            disconnectionObject: JSON.stringify(lastDisconnect),
-          },
-        });
-
-        this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
       } else if (shouldReconnect) {
         await this.connectToWhatsapp(this.phoneNumber);
       } else {
@@ -496,6 +523,7 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'open') {
+      this.clearReplacedRetry();
       this.instance.wuid = this.client.user.id.replace(/:\d+/, '');
       try {
         const profilePic = await this.profilePicture(this.instance.wuid);
@@ -753,6 +781,10 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
     try {
+      if (this.replacedTimer) {
+        clearTimeout(this.replacedTimer);
+        this.replacedTimer = null;
+      }
       this.loadChatwoot();
       this.loadSettings();
       this.loadWebhook();
@@ -1904,9 +1936,13 @@ export class BaileysStartupService extends ChannelStartupService {
   };
 
   private eventHandler() {
+    const sock = this.client;
     this.client.ev.process(async (events) => {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
         try {
+          if (sock !== this.client || this.endSession) {
+            return;
+          }
           if (!this.endSession) {
             const database = this.configService.get<Database>('DATABASE');
             const settings = await this.findSettings();
@@ -1931,7 +1967,7 @@ export class BaileysStartupService extends ChannelStartupService {
             }
 
             if (events['connection.update']) {
-              this.connectionUpdate(events['connection.update']);
+              await this.connectionUpdate(events['connection.update']);
             }
 
             if (events['creds.update']) {
