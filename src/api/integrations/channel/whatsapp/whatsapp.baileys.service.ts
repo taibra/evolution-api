@@ -426,8 +426,39 @@ export class BaileysStartupService extends ChannelStartupService {
     if (connection === 'close') {
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
-      const shouldReconnect = !codesToNotReconnect.includes(statusCode);
-      if (shouldReconnect) {
+      // 440 means another session replaced this one. Reconnecting now fights that session and the close never gets saved.
+      const replaced = statusCode === DisconnectReason.connectionReplaced;
+      const shouldReconnect = !replaced && !codesToNotReconnect.includes(statusCode);
+      if (replaced) {
+        this.endSession = true;
+        this.logger.warn(`Instance "${this.instance.name}" replaced (440). Closing without reconnect.`);
+        this.client?.ws?.close();
+        try {
+          this.client?.end(new Error('Connection replaced'));
+        } catch (error) {
+          this.logger.error(error);
+        }
+
+        this.sendDataWebhook(Events.STATUS_INSTANCE, {
+          instance: this.instance.name,
+          status: 'closed',
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject: JSON.stringify(lastDisconnect),
+        });
+
+        await this.prismaRepository.instance.update({
+          where: { id: this.instanceId },
+          data: {
+            connectionStatus: 'close',
+            disconnectionAt: new Date(),
+            disconnectionReasonCode: statusCode,
+            disconnectionObject: JSON.stringify(lastDisconnect),
+          },
+        });
+
+        this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+      } else if (shouldReconnect) {
         await this.connectToWhatsapp(this.phoneNumber);
       } else {
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
